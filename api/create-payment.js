@@ -54,6 +54,7 @@ export async function POST(request) {
         failureStage = "paypal_api";
         const order = await paypal("/v2/checkout/orders", {
           method: "POST",
+          headers: { Prefer: "return=representation" },
           body: JSON.stringify({
             intent: "CAPTURE",
             purchase_units: [{
