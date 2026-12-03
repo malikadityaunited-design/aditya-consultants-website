@@ -42,11 +42,15 @@ export async function POST(request) {
       amount: price.amount, currency: price.currency, price_label: price.label,
       status: "pending_payment", created_at: new Date().toISOString()
     };
+    let failureStage = "booking_record";
     try {
       await writeBooking(id, booking, PENDING_RECORD_SECONDS);
       const siteUrl = process.env.SITE_URL.replace(/\/$/, "");
       if (market === "United Kingdom") {
+        failureStage = "paypal_configuration";
+        const mode = paypalMode();
         requireEnv("PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET");
+        failureStage = "paypal_api";
         const order = await paypal("/v2/checkout/orders", {
           method: "POST",
           body: JSON.stringify({
@@ -67,12 +71,22 @@ export async function POST(request) {
           })
         });
         const unit = order.purchase_units?.[0];
-        if (!order.id || unit?.reference_id !== id || unit?.custom_id !== id
-          || unit?.amount?.currency_code !== "GBP" || unit?.amount?.value !== "50.00"
-          || unit?.payee?.email_address?.toLowerCase() !== "adityamalik@atomicmail.io") {
-          throw new Error("PayPal did not return the expected order.");
+        const checks = {
+          order_id_present: Boolean(order.id),
+          reference_match: unit?.reference_id === id,
+          custom_id_match: unit?.custom_id === id,
+          currency_match: unit?.amount?.currency_code === "GBP",
+          amount_match: unit?.amount?.value === "50.00",
+          payee_match: unit?.payee?.email_address?.toLowerCase() === "adityamalik@atomicmail.io"
+        };
+        if (Object.values(checks).some((ok) => !ok)) {
+          const error = new Error("PayPal did not return the expected order.");
+          error.stage = "order_validation";
+          error.checks = checks;
+          throw error;
         }
         booking.paypal_order_id = order.id;
+        failureStage = "booking_record_update";
         await writeBooking(id, booking, PENDING_RECORD_SECONDS);
         return json({
           booking_id: id,
@@ -80,7 +94,7 @@ export async function POST(request) {
           provider: "paypal",
           paypal_order_id: order.id,
           paypal_client_id: process.env.PAYPAL_CLIENT_ID,
-          mode: paypalMode()
+          mode
         }, 201);
       }
 
@@ -127,7 +141,11 @@ export async function POST(request) {
       const provider = market === "United Kingdom" ? "PayPal" : "Cashfree";
       console.error(`${provider} booking payment setup failed`, {
         provider_status: providerStatus,
-        provider_code: providerCode
+        provider_code: providerCode,
+        provider_stage: error?.stage || failureStage,
+        error_type: /^[A-Za-z0-9_.-]{1,40}$/.test(error?.name || "") ? error.name : "Error",
+        network_cause_code: /^[A-Z0-9_]{1,32}$/.test(error?.cause?.code || "") ? error.cause.code : null,
+        order_checks: error?.checks || null
       });
       await releaseHold(date, time, id).catch(() => {});
       await redis("DEL", bookingKey(id)).catch(() => {});
