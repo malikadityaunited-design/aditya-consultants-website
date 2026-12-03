@@ -26,9 +26,10 @@ export async function POST(request) {
     const forwarded = request.headers.get("x-forwarded-for")?.split(",").map((part) => part.trim()) || [];
     const ip = forwarded[forwarded.length - 1] || "unknown";
     const ipHash = crypto.createHash("sha256").update(ip).digest("hex").slice(0, 24);
-    const rateKey = "ac:rate:" + ipHash;
+    const providerKey = market === "United Kingdom" ? "paypal" : "cashfree";
+    const rateKey = `ac:rate:${providerKey}:${ipHash}`;
     const hits = await redis("INCR", rateKey);
-    await redis("EXPIRE", rateKey, 900);
+    if (Number(hits) === 1) await redis("EXPIRE", rateKey, 900);
     if (Number(hits) > 8) return json({ error: "Too many booking attempts. Please try again later." }, 429);
 
     const id = crypto.randomUUID();
