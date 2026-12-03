@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import {
   json, redis, requireEnv, slotKey, validSlot, bookingKey, writeBooking, releaseHold,
-  MARKET_PRICES, SLOT_HOLD_SECONDS, PENDING_RECORD_SECONDS, razorpay
+  MARKET_PRICES, SLOT_HOLD_SECONDS, PENDING_RECORD_SECONDS, cashfree, cashfreeMode
 } from "../lib/booking.js";
 
 export async function POST(request) {
@@ -14,8 +14,8 @@ export async function POST(request) {
   const date = body.date;
   const time = body.time;
   const market = body.market;
-  if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return json({ error: "Enter your name and a valid email address." }, 400);
+  if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\+?[0-9\s().-]{8,24}$/.test(phone) || phone.replace(/\D/g, "").length < 8) {
+    return json({ error: "Enter your name, a valid email address and phone number." }, 400);
   }
   if (!MARKET_PRICES[market] || !validSlot(date, time)) {
     return json({ error: "That weekday or time is no longer bookable. Please choose another slot." }, 400);
@@ -43,36 +43,48 @@ export async function POST(request) {
     };
     try {
       await writeBooking(id, booking, PENDING_RECORD_SECONDS);
-      requireEnv("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET");
-      const order = await razorpay("/orders", {
+      requireEnv("CASHFREE_CLIENT_ID", "CASHFREE_CLIENT_SECRET");
+      const cashfreeOrderId = "ac_" + id.replaceAll("-", "");
+      const siteUrl = process.env.SITE_URL.replace(/\/$/, "");
+      const order = await cashfree("/orders", {
         method: "POST",
         body: JSON.stringify({
-          amount: price.amount,
-          currency: price.currency,
-          receipt: id,
-          notes: { booking_id: id, date, time_ist: time, market }
+          order_id: cashfreeOrderId,
+          order_amount: Number((price.amount / 100).toFixed(2)),
+          order_currency: price.currency,
+          customer_details: {
+            customer_id: cashfreeOrderId,
+            customer_name: name,
+            customer_email: email,
+            customer_phone: phone.replace(/[^\d+]/g, "")
+          },
+          order_meta: {
+            return_url: `${siteUrl}/booking-result.html?booking_id=${encodeURIComponent(id)}`,
+            notify_url: `${siteUrl}/api/cashfree-webhook`
+          },
+          order_note: `45-minute consultation (${market})`,
+          order_expiry_time: new Date(Date.now() + SLOT_HOLD_SECONDS * 1000).toISOString(),
+          order_tags: { booking_id: id, date, time_ist: time, market }
         })
       });
-      if (!order.id || order.amount !== price.amount || order.currency !== price.currency) {
-        throw new Error("Razorpay did not return the expected order.");
+      if (order.order_id !== cashfreeOrderId
+        || !order.payment_session_id
+        || Number(order.order_amount) !== Number((price.amount / 100).toFixed(2))
+        || order.order_currency !== price.currency) {
+        throw new Error("Cashfree did not return the expected order.");
       }
-      booking.razorpay_order_id = order.id;
+      booking.cashfree_order_id = order.order_id;
       await writeBooking(id, booking, PENDING_RECORD_SECONDS);
       return json({
         booking_id: id,
         checkout: true,
-        key_id: process.env.RAZORPAY_KEY_ID,
-        order_id: order.id,
-        amount: price.amount,
-        currency: price.currency,
-        name,
-        email,
-        phone
+        payment_session_id: order.payment_session_id,
+        mode: cashfreeMode()
       }, 201);
     } catch (error) {
       const providerStatus = Number.isInteger(error?.status) ? error.status : null;
       const providerCode = /^[A-Za-z0-9_.-]{1,80}$/.test(error?.code || "") ? error.code : null;
-      const provider = "Razorpay";
+      const provider = "Cashfree";
       console.error(`${provider} booking payment setup failed`, {
         provider_status: providerStatus,
         provider_code: providerCode
@@ -82,7 +94,7 @@ export async function POST(request) {
       const message = providerStatus === 401 || providerStatus === 403
         ? `${provider} did not authorize the request (HTTP ${providerStatus}). Check that the API credentials match the selected environment.`
         : providerStatus === 400
-          ? `${provider} rejected the payment request. Check the Vercel function log for its status and error code.`
+          ? `${provider} rejected the payment request. Check the Vercel function log for its status and error code. For GBP, confirm international payments and GBP are enabled on the merchant account.`
           : `The payment service could not prepare ${provider} checkout. Please try again.`;
       return json({ error: message }, 502);
     }

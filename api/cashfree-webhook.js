@@ -25,7 +25,7 @@ export async function POST(request) {
     const id = bookingIdFromCashfreeOrder(orderId);
     if (!id) return json({ received: true });
     const booking = await readBooking(id);
-    if (!booking || booking.cashfree_order_id !== orderId || booking.currency !== "INR") {
+    if (!booking || booking.cashfree_order_id !== orderId) {
       return json({ received: true });
     }
     const order = await cashfree("/orders/" + encodeURIComponent(orderId));
