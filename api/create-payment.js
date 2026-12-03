@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
 import {
   json, redis, requireEnv, slotKey, validSlot, bookingKey, writeBooking, releaseHold,
-  MARKET_PRICES, SLOT_HOLD_SECONDS, PENDING_RECORD_SECONDS, cashfree, cashfreeMode
+  MARKET_PRICES, SLOT_HOLD_SECONDS, PENDING_RECORD_SECONDS, cashfree, cashfreeMode,
+  paypal, paypalMode
 } from "../lib/booking.js";
 
 export async function POST(request) {
@@ -43,9 +44,48 @@ export async function POST(request) {
     };
     try {
       await writeBooking(id, booking, PENDING_RECORD_SECONDS);
+      const siteUrl = process.env.SITE_URL.replace(/\/$/, "");
+      if (market === "United Kingdom") {
+        requireEnv("PAYPAL_CLIENT_ID", "PAYPAL_CLIENT_SECRET");
+        const order = await paypal("/v2/checkout/orders", {
+          method: "POST",
+          body: JSON.stringify({
+            intent: "CAPTURE",
+            purchase_units: [{
+              reference_id: id,
+              custom_id: id,
+              description: "45-minute consultation (United Kingdom)",
+              amount: { currency_code: "GBP", value: "50.00" },
+              payee: { email_address: "adityamalik@atomicmail.io" }
+            }],
+            application_context: {
+              brand_name: "ADITYA CONSULTANTS",
+              user_action: "PAY_NOW",
+              return_url: `${siteUrl}/booking-result.html?booking_id=${encodeURIComponent(id)}`,
+              cancel_url: `${siteUrl}/booking.html?market=United%20Kingdom&payment=cancelled`
+            }
+          })
+        });
+        const unit = order.purchase_units?.[0];
+        if (!order.id || unit?.reference_id !== id || unit?.custom_id !== id
+          || unit?.amount?.currency_code !== "GBP" || unit?.amount?.value !== "50.00"
+          || unit?.payee?.email_address?.toLowerCase() !== "adityamalik@atomicmail.io") {
+          throw new Error("PayPal did not return the expected order.");
+        }
+        booking.paypal_order_id = order.id;
+        await writeBooking(id, booking, PENDING_RECORD_SECONDS);
+        return json({
+          booking_id: id,
+          checkout: true,
+          provider: "paypal",
+          paypal_order_id: order.id,
+          paypal_client_id: process.env.PAYPAL_CLIENT_ID,
+          mode: paypalMode()
+        }, 201);
+      }
+
       requireEnv("CASHFREE_CLIENT_ID", "CASHFREE_CLIENT_SECRET");
       const cashfreeOrderId = "ac_" + id.replaceAll("-", "");
-      const siteUrl = process.env.SITE_URL.replace(/\/$/, "");
       const order = await cashfree("/orders", {
         method: "POST",
         body: JSON.stringify({
@@ -84,7 +124,7 @@ export async function POST(request) {
     } catch (error) {
       const providerStatus = Number.isInteger(error?.status) ? error.status : null;
       const providerCode = /^[A-Za-z0-9_.-]{1,80}$/.test(error?.code || "") ? error.code : null;
-      const provider = "Cashfree";
+      const provider = market === "United Kingdom" ? "PayPal" : "Cashfree";
       console.error(`${provider} booking payment setup failed`, {
         provider_status: providerStatus,
         provider_code: providerCode
@@ -94,7 +134,7 @@ export async function POST(request) {
       const message = providerStatus === 401 || providerStatus === 403
         ? `${provider} did not authorize the request (HTTP ${providerStatus}). Check that the API credentials match the selected environment.`
         : providerStatus === 400
-          ? `${provider} rejected the payment request. Check the Vercel function log for its status and error code. For GBP, confirm international payments and GBP are enabled on the merchant account.`
+          ? `${provider} rejected the payment request. Check the Vercel function log for its status and error code. Confirm that the selected payment currency is enabled on the merchant account.`
           : `The payment service could not prepare ${provider} checkout. Please try again.`;
       return json({ error: message }, 502);
     }
